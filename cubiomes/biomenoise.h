@@ -267,6 +267,10 @@ int climateToBiome(int mc, const uint64_t np[6], uint64_t *dat);
 extern int g_sf_amplified;     // 1 = amplified offset spline (1.18+)
 extern int g_sf_fixed_biome;   // >= 0: every overworld biome lookup returns this
 
+// Seed Finder perf: pre-screen for target biomes (see biomenoise.c)
+extern int g_sf_prune_on;
+int sf_biome_prune_setup(int mc, const uint32_t mask[8]);
+
 /**
  * Initialize BiomeNoise for only a single climate parameter.
  * If nptype == NP_DEPTH, the value is sampled at y=0. Note that this value

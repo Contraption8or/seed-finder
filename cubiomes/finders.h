@@ -310,6 +310,9 @@ int nextStronghold(StrongholdIter *sh, const Generator *g);
  */
 Pos estimateSpawn(const Generator *g, uint64_t *rng);
 
+// Seed Finder perf: first coarse pass of the 1.18+ spawn search (see finders.c)
+Pos findFittestPosCoarse(const Generator *g);
+
 /* Finds the spawn point in the world.
  * Warning: Slow, and may be inaccurate because the world spawn depends on
  * grass blocks!

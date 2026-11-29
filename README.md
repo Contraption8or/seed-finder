@@ -88,27 +88,56 @@ and don't block the search.
 
 ### Code mode
 
-The **Code** tab is a tiny language for very specific searches, one condition per
-line (all must match). The **Reference** under the editor lists everything; click a
-line to add it. Switching to Code converts your builder filters automatically.
+The **Code** tab is a small language for very specific searches: one condition per
+line, all must match, and `or` inside a line for alternatives. The **Reference**
+under the editor is grouped by topic, searchable, and every example can be clicked
+to add it. Switching to Code converts your builder filters automatically.
 
 ```
 version 26.3
 world amplified
 center spawn
 spawn in plains, meadow, @forests size 400 90%
-village(desert) >= 2 within 600
-zombie village within 900
+
+# where a structure is: biome at any height, ground height, neighbours, chests, variants
+desert_pyramid within 1500 where biome is desert and biome at lava level is dripstone_caves
+village within 800 where height >= 100 and near igloo within 300
+ruined_portal within 300 where giant and biome is not @oceans
+igloo within 1000 where with basement
+
+village(desert) >= 2 within 600 or zombie village within 900
+biome dripstone_caves at y -40 within 200
 chests >= 3 within 250          # e.g. a desert pyramid, or 3 shipwrecks/treasures together
 swamp_hut cluster 3 within 150 near 2000
-biome none @oceans within 300
-cave biome lush_caves within 100
 end_city_ship within 1500
 ```
 
-Biomes use their game IDs; `*` is a wildcard (`*ocean*`) and `@oceans`,
-`@forests`, `@land`, etc. are groups. Mistyped names get a suggestion and the
-line number.
+Heights can be numbers or `lava level`, `sea level`, `deepslate`, `bedrock`,
+`build limit` (adjusted for the version). Biomes use their game IDs; `*` is a
+wildcard (`*ocean*`) and `@oceans`, `@forests`, `@land`, etc. are groups. Mistyped
+names get a suggestion and the line number, and the impossible-filter checker also
+understands `where` conditions (e.g. a desert pyramid "where biome is plains", or an
+outpost within 160 blocks of a village, which the game never generates).
+
+### Speed
+
+Searches run on every thread you allow, and the engine avoids work that can't change
+the answer (results are identical to a straightforward search; this is checked
+against the original engine on every benchmark):
+
+- The spawn search, which every spawn-based filter needs, drops candidate points as
+  soon as they can't beat the best one: **~6× faster**.
+- A cheap first pass bounds where the spawn can be, so seeds without a matching
+  structure nearby are rejected before the full spawn search (rare structures:
+  **~20×**).
+- "Is this one of these biomes?" checks skip most of the work for points whose
+  temperature/humidity rule the biomes out: **~5×** for biome filters.
+- Strongholds that can't be in range (or are certainly in range) skip their biome
+  scan: **~4×**.
+
+Typical speed on one thread: 2,700–3,000 seeds/s for spawn-based structure filters,
+8,000+/s for rare structures, ~500,000/s for structure filters measured from 0,0.
+Multiply by the number of threads.
 
 ## World types
 
@@ -127,6 +156,12 @@ fixed-biome worlds place strongholds at a random point near each ring position
 instead of scanning for a biome, and superflat worlds use seed 0 for strongholds.
 
 ## Map
+
+In the desktop app, structure markers use the real item/block textures from **your own
+Minecraft install** (the launcher's newest downloaded version): a bell for villages,
+an eye of ender for strongholds, a trial key for trial chambers, and so on. Seed Finder
+doesn't include any Minecraft files; without an install (or in the browser version)
+it uses lettered markers.
 
 Drag to pan, scroll to zoom, double-click to zoom in. Hovering shows the biome
 and coordinates (plus the Nether/Overworld conversion). Click a marker to copy

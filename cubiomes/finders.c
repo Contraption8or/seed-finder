@@ -1001,6 +1001,55 @@ uint64_t calcFitness(const Generator *g, int x, int z)
     return q;
 }
 
+// Seed Finder perf: exact fitness, or UINT64_MAX once it can't beat 'best'
+static inline uint64_t sf_sq_out(int64_t v, int64_t lo, int64_t hi)
+{
+    int64_t q = v > hi ? v - hi : v < lo ? lo - v : 0;
+    return (uint64_t)(q * q);
+}
+
+static inline uint64_t sf_fit_from_ds(const Generator *g, uint64_t ds, int x, int z)
+{
+    uint64_t a = (int64_t)x*x, b = (int64_t)z*z;
+    if (g->mc <= MC_1_21_1)
+    {
+        double s = (double)(a + b) / (2500 * 2500);
+        return (uint64_t)(s*s * 1e8) + ds;
+    }
+    return ds * (2048LL * 2048LL) + a + b;
+}
+
+static uint64_t calcFitnessBounded(const Generator *g, int x, int z, uint64_t best)
+{
+    // the distance-from-origin term alone already loses: no sampling needed
+    if (sf_fit_from_ds(g, 0, x, z) >= best) return UINT64_MAX;
+    const BiomeNoise *bn = &g->bn;
+    int qx = x >> 2, qz = z >> 2;
+    double px = qx, pz = qz;
+    px += sampleDoublePerlin(&bn->climate[NP_SHIFT], qx, 0, qz) * 4.0;
+    pz += sampleDoublePerlin(&bn->climate[NP_SHIFT], qz, qx, 0) * 4.0;
+
+    float c = sampleDoublePerlin(&bn->climate[NP_CONTINENTALNESS], px, 0, pz);
+    uint64_t ds = sf_sq_out((int64_t)(10000.0F*c), -1100, 10000);
+    if (sf_fit_from_ds(g, ds, x, z) >= best) return UINT64_MAX;
+
+    float w = sampleDoublePerlin(&bn->climate[NP_WEIRDNESS], px, 0, pz);
+    int64_t wn = (int64_t)(10000.0F*w);
+    uint64_t w1 = sf_sq_out(wn, -10000, -1600), w2 = sf_sq_out(wn, 1600, 10000);
+    ds += w1 < w2 ? w1 : w2;
+    if (sf_fit_from_ds(g, ds, x, z) >= best) return UINT64_MAX;
+
+    float e = sampleDoublePerlin(&bn->climate[NP_EROSION], px, 0, pz);
+    ds += sf_sq_out((int64_t)(10000.0F*e), -10000, 10000);
+    if (sf_fit_from_ds(g, ds, x, z) >= best) return UINT64_MAX;
+
+    float t = sampleDoublePerlin(&bn->climate[NP_TEMPERATURE], px, 0, pz);
+    float h = sampleDoublePerlin(&bn->climate[NP_HUMIDITY], px, 0, pz);
+    ds += sf_sq_out((int64_t)(10000.0F*t), -10000, 10000);
+    ds += sf_sq_out((int64_t)(10000.0F*h), -10000, 10000);
+    return sf_fit_from_ds(g, ds, x, z);
+}
+
 static
 void findFittest(const Generator *g, Pos *pos, uint64_t *fitness, double maxrad, double step)
 {
@@ -1012,7 +1061,7 @@ void findFittest(const Generator *g, Pos *pos, uint64_t *fitness, double maxrad,
         {
             int x = p.x + (int)(sin(ang) * rad);
             int z = p.z + (int)(cos(ang) * rad);
-            uint64_t fit = calcFitness(g, x, z);
+            uint64_t fit = calcFitnessBounded(g, x, z, *fitness); // Seed Finder perf
             // Then update pos and fitness if combined total is lower/better
             if (fit < *fitness)
             {
@@ -1022,6 +1071,16 @@ void findFittest(const Generator *g, Pos *pos, uint64_t *fitness, double maxrad,
             }
         }
     }
+}
+
+// Seed Finder perf: only the first, coarse pass of the spawn search. The final spawn
+// is within 512 (second pass) + 16 (chunk centre) + 96 (surface search) blocks.
+Pos findFittestPosCoarse(const Generator *g)
+{
+    Pos spawn = {0, 0};
+    uint64_t fitness = calcFitness(g, 0, 0);
+    findFittest(g, &spawn, &fitness, 2048.0, 512.0);
+    return spawn;
 }
 
 static

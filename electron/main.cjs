@@ -5,6 +5,7 @@ const { app, BrowserWindow, protocol, dialog, ipcMain, shell } = require('electr
 const path = require('path');
 const fs = require('fs');
 const { autoUpdater } = require('electron-updater');
+const { loadTextures } = require('./textures.cjs');
 
 const WEB = path.join(__dirname, '..', 'web');
 const SMOKE = !!process.env.SF_SMOKE_TEST; // CI/dev: load, report errors, quit
@@ -104,6 +105,11 @@ function setupUpdater() {
   });
 
   ipcMain.handle('sf:version', () => app.getVersion());
+  // structure icons from the user's own Minecraft install
+  ipcMain.handle('sf:textures', (_e, names) => {
+    try { return loadTextures(Array.isArray(names) ? names.slice(0, 200).map(String) : []); }
+    catch (err) { return { source: null, textures: {}, error: String(err && err.message || err) }; }
+  });
   ipcMain.handle('sf:update-status', () => updateStatus);
   ipcMain.handle('sf:check-updates', () => { checkForUpdates(); return true; });
   ipcMain.handle('sf:install-update', () => { if (updateStatus.state === 'ready') autoUpdater.quitAndInstall(); });

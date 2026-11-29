@@ -1,6 +1,7 @@
 import { loadModule, createEngine } from './wasm-api.js';
 import { analyze } from './checker.js';
-import { parse as parseCode, toCode, REFERENCE, STARTER } from './dsl.js';
+import { encodeFilters as encode } from './encode.js';
+import { parse as parseCode, toCode, whereText, REFERENCE, STARTER } from './dsl.js';
 
 // ---------------------------------------------------------------------------
 // Static data
@@ -30,6 +31,57 @@ const STRUCTS = [
   { id: 20, name: 'End City',         color: '#d9c9f2', g: 'E' },
 ];
 const END_CITY_SHIP = 100;
+
+// Icons come from the user's own Minecraft install (desktop app only); the
+// first texture that exists in their version is used, else the letter icon.
+const ICON_TEXTURES = {
+  st5: ['item/bell.png', 'item/emerald.png'],
+  st1: ['block/chiseled_sandstone.png'],
+  st2: ['block/mossy_cobblestone.png'],
+  st3: ['item/cauldron.png'],
+  st4: ['item/snowball.png'],
+  st10: ['item/crossbow_standby.png', 'item/crossbow.png'],
+  st9: ['item/totem_of_undying.png'],
+  st8: ['item/prismarine_shard.png'],
+  st6: ['block/mossy_stone_bricks.png'],
+  st7: ['item/oak_boat.png', 'item/boat_oak.png'],
+  st14: ['item/heart_of_the_sea.png'],
+  st11: ['block/crying_obsidian.png', 'block/obsidian.png'],
+  st12: ['block/crying_obsidian.png', 'block/obsidian.png'],
+  st13: ['item/echo_shard.png'],
+  st23: ['item/brush.png'],
+  st24: ['item/trial_key.png'],
+  st25: ['item/campfire.png'],
+  st18: ['item/blaze_rod.png'],
+  st19: ['block/gilded_blackstone.png', 'item/gold_ingot.png'],
+  st20: ['item/shulker_shell.png'],
+  sh: ['item/ender_eye.png'],
+  spawn: ['item/compass_00.png', 'item/compass.png'],
+  slime: ['item/slime_ball.png'],
+  end: ['item/dragon_egg.png', 'block/dragon_egg.png'],
+};
+const textureImages = {}; // key -> HTMLImageElement
+let textureSource = null;
+
+async function loadGameTextures() {
+  const api = window.seedFinderApp;
+  if (!api || !api.textures) return;
+  const names = [...new Set(Object.values(ICON_TEXTURES).flat())];
+  let res;
+  try { res = await api.textures(names); } catch { return; }
+  if (!res || !res.source) return;
+  const load = (url) => new Promise((ok) => { const im = new Image(); im.onload = () => ok(im); im.onerror = () => ok(null); im.src = url; });
+  for (const [key, list] of Object.entries(ICON_TEXTURES)) {
+    const name = list.find((n) => res.textures[n]);
+    if (!name) continue;
+    const im = await load(res.textures[name]);
+    if (im) textureImages[key] = im;
+  }
+  textureSource = res.source;
+  iconCache.clear();
+  renderLegend();
+  requestDraw();
+}
 const STRUCT_BY_ID = Object.fromEntries(STRUCTS.map((s) => [s.id, s]));
 const DIM_NAMES = { 0: 'Overworld', '-1': 'Nether', 1: 'End' };
 const TILE = 64;
@@ -368,8 +420,9 @@ function centerFor(dim) {
 }
 
 const iconCache = new Map();
-function icon(color, glyph, shape = 'circle') {
-  const k = color + glyph + shape;
+function icon(color, glyph, shape = 'circle', texKey = null) {
+  const tex = texKey && textureImages[texKey];
+  const k = color + glyph + shape + (tex ? texKey : '');
   if (iconCache.has(k)) return iconCache.get(k);
   const dpr = window.devicePixelRatio || 1;
   const size = 20;
@@ -377,6 +430,17 @@ function icon(color, glyph, shape = 'circle') {
   c.width = c.height = size * dpr;
   const x = c.getContext('2d');
   x.scale(dpr, dpr);
+  if (tex) {
+    // real game texture in a small square frame in the structure's colour
+    x.fillStyle = 'rgba(14, 14, 18, .9)';
+    x.fillRect(0.5, 0.5, 19, 19);
+    x.lineWidth = 1.5; x.strokeStyle = color; x.strokeRect(0.75, 0.75, 18.5, 18.5);
+    x.imageSmoothingEnabled = false;
+    const sw = tex.width, sh = Math.min(tex.height, tex.width); // animated strips: first frame
+    x.drawImage(tex, 0, 0, sw, sh, 2, 2, 16, 16);
+    iconCache.set(k, c);
+    return c;
+  }
   x.beginPath();
   if (shape === 'diamond') { x.moveTo(10, 1); x.lineTo(19, 10); x.lineTo(10, 19); x.lineTo(1, 10); x.closePath(); }
   else if (shape === 'square') x.rect(2, 2, 16, 16);
@@ -529,17 +593,17 @@ function draw() {
       title = `${vt ? vt[1] : ''} village${st.ship >> 16 ? ' (zombie)' : ''}`.trim();
       title = title[0].toUpperCase() + title.slice(1);
     }
-    placeIcon(icon(d.color, d.g), st.x, st.z, title, `${st.x}, ${st.z}`);
+    placeIcon(icon(d.color, d.g, 'circle', 'st' + st.t), st.x, st.z, title, `${st.x}, ${st.z}`);
   }
   if (dim === 0 && info) {
-    if (!hidden.has('sh')) for (const p of info.strongholds) placeIcon(icon('#5b3fa8', 'Sh'), p.x, p.z, 'Stronghold', `${p.x}, ${p.z} (±8)`);
-    if (!hidden.has('spawn')) placeIcon(icon('#ffffff', '★', 'diamond'), info.spawn.x, info.spawn.z, 'World spawn', `${info.spawn.x}, ${info.spawn.z}`);
+    if (!hidden.has('sh')) for (const p of info.strongholds) placeIcon(icon('#5b3fa8', 'Sh', 'circle', 'sh'), p.x, p.z, 'Stronghold', `${p.x}, ${p.z} (±8)`);
+    if (!hidden.has('spawn')) placeIcon(icon('#ffffff', '★', 'diamond', 'spawn'), info.spawn.x, info.spawn.z, 'World spawn', `${info.spawn.x}, ${info.spawn.z}`);
   }
   if (dim === -1 && info && !hidden.has('spawn')) {
     const p = { x: floorDiv(info.spawn.x, 8), z: floorDiv(info.spawn.z, 8) };
-    placeIcon(icon('#ffffff', '★', 'diamond'), p.x, p.z, 'Spawn ÷ 8 (portal link)', `${p.x}, ${p.z}`);
+    placeIcon(icon('#ffffff', '★', 'diamond', 'spawn'), p.x, p.z, 'Spawn ÷ 8 (portal link)', `${p.x}, ${p.z}`);
   }
-  if (dim === 1 && !hidden.has('spawn')) placeIcon(icon('#222222', '◎'), 0, 0, 'Exit portal / dragon island', '0, 0');
+  if (dim === 1 && !hidden.has('spawn')) placeIcon(icon('#9a7bd8', '◎', 'circle', 'end'), 0, 0, 'Exit portal / dragon island', '0, 0');
 
   if (s > 64 && dim !== 1) {
     ctx.fillStyle = 'rgba(0,0,0,.6)'; ctx.fillRect(W / 2 - 120, H - 34, 240, 22);
@@ -677,18 +741,19 @@ function renderLegend() {
   };
   const dim = state.dim;
   if (dim === 0) {
-    item('spawn', icon('#ffffff', '★', 'diamond'), 'World spawn');
-    item('sh', icon('#5b3fa8', 'Sh'), 'Stronghold');
-    item('slime', icon('#50dc5a', '', 'square'), 'Slime chunks (zoomed in)');
+    item('spawn', icon('#ffffff', '★', 'diamond', 'spawn'), 'World spawn');
+    item('sh', icon('#5b3fa8', 'Sh', 'circle', 'sh'), 'Stronghold');
+    item('slime', icon('#50dc5a', '', 'square', 'slime'), 'Slime chunks (zoomed in)');
   }
   const seen = new Set();
   for (const s of STRUCTS) {
     if (structAvail.get(s.id) !== dim || seen.has(s.name)) continue;
     seen.add(s.name);
-    item('st' + s.id, icon(s.color, s.g), s.name + (s.maxScale ? ' (zoomed in)' : ''));
+    item('st' + s.id, icon(s.color, s.g, 'circle', 'st' + s.id), s.name + (s.maxScale ? ' (zoomed in)' : ''));
   }
   item('radius', null, 'Filter radius');
   item('grid', null, 'Grid');
+  if (textureSource) el.append(h('div', { class: 'lnote' }, `Icons from your Minecraft ${textureSource}`));
 }
 
 // ---------------------------------------------------------------------------
@@ -713,6 +778,7 @@ function loadVersionMeta() {
     const d = meta.structDim(s.id);
     if (d !== 99) structAvail.set(s.id, d);
   }
+  if ($('codeRef').children.length) renderReference(); // names depend on the version
 }
 
 function setupVersions() {
@@ -1007,6 +1073,11 @@ function renderFilters() {
       title = 'Slime chunks';
       body = [h('div', { class: 'inline' }, 'at least', numInput(f, 'min', { min: 1, width: '56px' }), 'within', numInput(f, 'radius', { min: 8, step: 16 }), 'blocks of', span(centerText(0)))];
     }
+    const extras = [];
+    if (f.where) extras.push('where' + whereText(f.where, (ids) => ids.map((id) => prettyBiome(meta.biomeName(id))).join(', ')).slice(6));
+    if (f.group) extras.push(`one of the "or" options on code line ${f.line ?? '?'}`);
+    if (f.layer && f.layer.startsWith('y:')) extras.push(`checked at y ${f.layer.slice(2)}`);
+    if (extras.length) body.push(h('div', { class: 'hint code-extra' }, 'From Code: ' + extras.join(' · '), h('button', { class: 'mini ghost', textContent: 'Edit in Code', onclick: () => setFilterMode('code') })));
     box.append(h('div', { class: 'filter' }, h('div', { class: 'ftitle' }, title, tools), ...body));
   });
   refreshIssues();
@@ -1017,50 +1088,8 @@ function changed(fromCode = false) {
   persist(); requestDraw(); refreshIssues();
 }
 
-const FILTER_CODES = { spawnBiome: 1, biome: 2, struct: 3, stronghold: 4, slime: 5, cluster: 6, spawnDist: 7, spawnHeight: 8, chests: 9 };
-
 function encodeFilters() {
-  const HDR = 4, REC = 16;
-  const arr = new Int32Array(HDR + REC * 32);
-  arr[0] = state.center; arr[2] = state.cx; arr[3] = state.cz;
-  let n = 0;
-  const problems = [];
-  for (const f of state.filters) {
-    if (n >= 32) { problems.push('At most 32 filters.'); break; }
-    const b = HDR + n * REC;
-    if ((f.type === 'spawnBiome' || f.type === 'biome') && !f.biomes.length) { problems.push('A biome filter has no biome selected.'); continue; }
-    if ((f.type === 'struct' || f.type === 'cluster') && structDimOf(f.st) === undefined) { problems.push(`${structLabel(f.st)} does not exist in this version.`); continue; }
-    arr[b] = FILTER_CODES[f.type];
-    switch (f.type) {
-      case 'spawnBiome':
-        arr[b + 1] = f.exclude ? 1 : 0;
-        arr[b + 2] = !f.exclude && f.size > 0 ? f.size : 0; arr[b + 3] = f.sizePct || 90;
-        break;
-      case 'chests': arr[b + 2] = f.radius; arr[b + 3] = f.min; arr[b + 4] = f.size || 16; break;
-      case 'spawnDist': arr[b + 2] = f.max; arr[b + 3] = f.min || 0; break;
-      case 'spawnHeight': arr[b + 2] = f.min; arr[b + 3] = f.max; break;
-      case 'biome': {
-        const qy = f.dim === 0 ? LAYERS[f.layer || 'surface'][0] : f.dim === -1 ? 8 : 16;
-        arr[b + 1] = f.dim; arr[b + 2] = f.radius; arr[b + 3] = { any: 0, none: 1, all: 2, cover: 3 }[f.mode] ?? 0;
-        arr[b + 4] = qy; arr[b + 5] = f.min ?? 0; arr[b + 6] = f.max ?? 100;
-        break;
-      }
-      case 'struct':
-        arr[b + 1] = f.st; arr[b + 2] = f.radius; arr[b + 3] = f.min ?? 1;
-        arr[b + 4] = f.max === '' || f.max == null ? -1 : f.max;
-        arr[b + 5] = f.st === 5 ? (f.variant || 0) : 0;
-        arr[b + 6] = f.st === 5 ? ({ any: 0, only: 1, no: 2 }[f.zombie || 'any']) : 0;
-        if (arr[b + 4] >= 0 && arr[b + 4] < arr[b + 3]) problems.push(`${structLabel(f.st)}: "at most" is less than "at least".`);
-        break;
-      case 'cluster': arr[b + 1] = f.st; arr[b + 2] = f.radius; arr[b + 3] = f.size; arr[b + 4] = f.count; break;
-      case 'stronghold': arr[b + 2] = f.radius; arr[b + 3] = f.min || 1; arr[b + 4] = -1; break;
-      case 'slime': arr[b + 2] = f.radius; arr[b + 3] = f.min || 1; break;
-    }
-    for (const id of f.biomes || []) arr[b + 8 + (id >> 5)] |= 1 << (id & 31);
-    n++;
-  }
-  arr[1] = n;
-  return { arr, problems };
+  return encode(state.filters, state.center, state.cx, state.cz, { structOk: (st) => structDimOf(st) !== undefined, structLabel });
 }
 
 // ---------------------------------------------------------------------------
@@ -1328,6 +1357,7 @@ function codeCtx() {
     biomeId: (name) => biomeIdByKey[name],
     biomeKeys: (dim) => biomes[dim].map((b) => b.key),
     biomeName: (id) => meta.biomeName(id),
+    mc: state.mc,
     groups,
   };
 }
@@ -1400,21 +1430,66 @@ function setupCodeMode() {
     if (e.key === 'Tab') { e.preventDefault(); const p = ta.selectionStart; ta.setRangeText('  ', p, ta.selectionEnd, 'end'); ta.dispatchEvent(new Event('input')); }
   });
   for (const b of $('modeTabs').children) b.onclick = () => setFilterMode(b.dataset.mode);
+  renderReference();
+}
+
+// Reference: one collapsible section per topic, a search box, and a names list
+// for the current version. Clicking an example adds it to the code.
+function renderReference() {
+  const ta = $('codeInput');
   const ref = $('codeRef');
-  for (const [section, items] of REFERENCE) {
-    ref.append(h('div', { class: 'ref-head' }, section));
-    for (const [code, desc] of items) {
-      ref.append(h('div', { class: 'ref-row', title: 'Click to add this line', onclick: () => {
-        const v = ta.value.replace(/\s*$/, '');
-        ta.value = (v ? v + '\n' : '') + code + '\n';
-        ta.dispatchEvent(new Event('input'));
-        ta.focus();
-      } }, h('code', {}, code), h('span', {}, desc)));
+  ref.innerHTML = '';
+  const insert = (code) => {
+    const v = ta.value.replace(/\s*$/, '');
+    ta.value = (v ? v + '\n' : '') + code + '\n';
+    ta.dispatchEvent(new Event('input'));
+    ta.focus();
+  };
+  const search = h('input', { class: 'ref-search', placeholder: 'Search the reference (e.g. "height", "zombie", "lava")', spellcheck: false });
+  ref.append(search);
+  const sections = [];
+  REFERENCE.forEach(([title, items], si) => {
+    const rows = items.map(([code, desc]) => {
+      const row = h('div', { class: 'ref-row', title: 'Click to add this to your code', onclick: () => insert(code) }, h('code', {}, code), h('span', {}, desc));
+      row.dataset.text = (code + ' ' + desc).toLowerCase();
+      return row;
+    });
+    const det = h('details', { class: 'ref-sec', open: si < 2 }, h('summary', {}, title, h('span', { class: 'ref-count' }, String(items.length))), ...rows);
+    sections.push({ det, rows });
+    ref.append(det);
+  });
+  // names for the selected version
+  const chip = (t) => h('code', { class: 'ref-chip', title: 'Click to copy', onclick: () => copy(t) }, t);
+  const kw = yKeywordsFor();
+  const names = h('details', { class: 'ref-sec' }, h('summary', {}, 'Names you can use'),
+    h('div', { class: 'ref-sub' }, 'Structures'),
+    h('div', { class: 'ref-chips' }, ...['village', 'desert_pyramid', 'jungle_temple', 'swamp_hut', 'igloo', 'outpost', 'mansion', 'monument', 'ocean_ruin',
+      'shipwreck', 'buried_treasure', 'ruined_portal', 'ancient_city', 'trail_ruins', 'trial_chambers', 'abandoned_camp', 'nether_portal', 'fortress',
+      'bastion', 'end_city', 'end_city_ship', 'stronghold', 'slime'].map(chip)),
+    h('div', { class: 'ref-sub' }, 'Heights (use anywhere a y number goes)'),
+    h('div', { class: 'ref-chips' }, ...Object.entries(kw).map(([k, v]) => h('span', { class: 'ref-kv' }, chip(k), ` = y ${v}`))),
+    h('div', { class: 'ref-sub' }, 'Biome groups (use @name)'),
+    h('div', { class: 'ref-chips' }, ...Object.keys(GROUP_ALIASES).map((k) => chip('@' + k))),
+    h('div', { class: 'ref-sub' }, 'Wildcards'),
+    h('div', { class: 'ref-note' }, '* matches anything: *ocean* (all oceans), *forest, snowy_*'),
+    h('div', { class: 'ref-sub' }, `Biomes in this version (${biomes[0].length + biomes[-1].length + biomes[1].length})`),
+    h('div', { class: 'ref-chips' }, ...[...biomes[0], ...biomes[-1], ...biomes[1]].map((b) => chip(b.key))));
+  ref.append(names);
+  search.oninput = () => {
+    const q = search.value.trim().toLowerCase();
+    for (const { det, rows } of sections) {
+      let any = false;
+      for (const r of rows) { const hit = !q || r.dataset.text.includes(q); r.hidden = !hit; any = any || hit; }
+      det.hidden = !any;
+      if (q && any) det.open = true;
     }
-  }
-  ref.append(h('div', { class: 'ref-head' }, 'Names'),
-    h('div', { class: 'ref-note' }, 'Biomes use their game IDs (cherry_grove, dark_forest…). Use * as a wildcard (*ocean*) or a group: ' +
-      Object.keys(GROUP_ALIASES).map((k) => '@' + k).join(', ') + '.'));
+  };
+}
+
+function yKeywordsFor() {
+  const modern = state.mc >= 22;
+  return { 'lava level': modern ? -54 : 10, 'sea level': 63, 'deepslate': 0, 'bedrock': modern ? -64 : 0,
+    'build limit': modern ? 319 : 255, 'world bottom': modern ? -64 : 0 };
 }
 
 async function boot() {
@@ -1441,6 +1516,7 @@ async function boot() {
   renderLegend();
   resetWorld();
   $('loading').hidden = true;
+  loadGameTextures();
   console.info('SEEDFINDER_READY');
 }
 

@@ -267,3 +267,217 @@ patch('finders.c', [
     }
 `],
 ], WT);
+
+// ---------------------------------------------------------------------------
+// Stage 3: speed (Seed Finder perf). Results are identical; only work that
+// cannot change the answer is skipped.
+//  - Spawn search: climate parameters are added to a point's "fitness" one at
+//    a time (cheapest-to-matter first) and the point is dropped as soon as it
+//    can no longer beat the best one. Temperature/humidity/erosion only count
+//    when outside [-1, 1], so they are rarely needed.
+//  - findFittestPosCoarse(): the first (coarse) spawn pass, so callers can
+//    bound where the spawn can be (within ~640 blocks of it) cheaply.
+// ---------------------------------------------------------------------------
+const PERF = 'Seed Finder perf';
+patch('finders.c', [
+  [`static
+void findFittest(const Generator *g, Pos *pos, uint64_t *fitness, double maxrad, double step)`,
+   `// ${PERF}: exact fitness, or UINT64_MAX once it can't beat 'best'
+static inline uint64_t sf_sq_out(int64_t v, int64_t lo, int64_t hi)
+{
+    int64_t q = v > hi ? v - hi : v < lo ? lo - v : 0;
+    return (uint64_t)(q * q);
+}
+
+static inline uint64_t sf_fit_from_ds(const Generator *g, uint64_t ds, int x, int z)
+{
+    uint64_t a = (int64_t)x*x, b = (int64_t)z*z;
+    if (g->mc <= MC_1_21_1)
+    {
+        double s = (double)(a + b) / (2500 * 2500);
+        return (uint64_t)(s*s * 1e8) + ds;
+    }
+    return ds * (2048LL * 2048LL) + a + b;
+}
+
+static uint64_t calcFitnessBounded(const Generator *g, int x, int z, uint64_t best)
+{
+    // the distance-from-origin term alone already loses: no sampling needed
+    if (sf_fit_from_ds(g, 0, x, z) >= best) return UINT64_MAX;
+    const BiomeNoise *bn = &g->bn;
+    int qx = x >> 2, qz = z >> 2;
+    double px = qx, pz = qz;
+    px += sampleDoublePerlin(&bn->climate[NP_SHIFT], qx, 0, qz) * 4.0;
+    pz += sampleDoublePerlin(&bn->climate[NP_SHIFT], qz, qx, 0) * 4.0;
+
+    float c = sampleDoublePerlin(&bn->climate[NP_CONTINENTALNESS], px, 0, pz);
+    uint64_t ds = sf_sq_out((int64_t)(10000.0F*c), -1100, 10000);
+    if (sf_fit_from_ds(g, ds, x, z) >= best) return UINT64_MAX;
+
+    float w = sampleDoublePerlin(&bn->climate[NP_WEIRDNESS], px, 0, pz);
+    int64_t wn = (int64_t)(10000.0F*w);
+    uint64_t w1 = sf_sq_out(wn, -10000, -1600), w2 = sf_sq_out(wn, 1600, 10000);
+    ds += w1 < w2 ? w1 : w2;
+    if (sf_fit_from_ds(g, ds, x, z) >= best) return UINT64_MAX;
+
+    float e = sampleDoublePerlin(&bn->climate[NP_EROSION], px, 0, pz);
+    ds += sf_sq_out((int64_t)(10000.0F*e), -10000, 10000);
+    if (sf_fit_from_ds(g, ds, x, z) >= best) return UINT64_MAX;
+
+    float t = sampleDoublePerlin(&bn->climate[NP_TEMPERATURE], px, 0, pz);
+    float h = sampleDoublePerlin(&bn->climate[NP_HUMIDITY], px, 0, pz);
+    ds += sf_sq_out((int64_t)(10000.0F*t), -10000, 10000);
+    ds += sf_sq_out((int64_t)(10000.0F*h), -10000, 10000);
+    return sf_fit_from_ds(g, ds, x, z);
+}
+
+static
+void findFittest(const Generator *g, Pos *pos, uint64_t *fitness, double maxrad, double step)`],
+  [`            uint64_t fit = calcFitness(g, x, z);
+            // Then update pos and fitness if combined total is lower/better`,
+   `            uint64_t fit = calcFitnessBounded(g, x, z, *fitness); // ${PERF}
+            // Then update pos and fitness if combined total is lower/better`],
+  [`static
+Pos findFittestPos(const Generator *g)
+{`,
+   `// ${PERF}: only the first, coarse pass of the spawn search. The final spawn
+// is within 512 (second pass) + 16 (chunk centre) + 96 (surface search) blocks.
+Pos findFittestPosCoarse(const Generator *g)
+{
+    Pos spawn = {0, 0};
+    uint64_t fitness = calcFitness(g, 0, 0);
+    findFittest(g, &spawn, &fitness, 2048.0, 512.0);
+    return spawn;
+}
+
+static
+Pos findFittestPos(const Generator *g)
+{`],
+], PERF);
+patch('finders.h', [
+  [`Pos estimateSpawn(const Generator *g, uint64_t *rng);`,
+   `Pos estimateSpawn(const Generator *g, uint64_t *rng);
+
+// ${PERF}: first coarse pass of the 1.18+ spawn search (see finders.c)
+Pos findFittestPosCoarse(const Generator *g);`],
+], PERF);
+// Biome pre-screen: when asking "is this one of these surface biomes?", a point
+// can only qualify if its temperature/humidity fall inside the union of those
+// biomes' parameter boxes (the overworld boxes tile the climate space, and a
+// surface biome only wins inside its own box). Points outside skip the other
+// noises and the tree lookup and come back as -2 ("not one of them").
+patch('biomenoise.h', [
+  [`extern int g_sf_fixed_biome;   // >= 0: every overworld biome lookup returns this`,
+   `extern int g_sf_fixed_biome;   // >= 0: every overworld biome lookup returns this
+
+// ${PERF}: pre-screen for target biomes (see biomenoise.c)
+extern int g_sf_prune_on;
+int sf_biome_prune_setup(int mc, const uint32_t mask[8]);`],
+], PERF);
+patch('biomenoise.c', [
+  [`int sampleBiomeNoise(const BiomeNoise *bn, int64_t *np, int x, int y, int z,
+    uint64_t *dat, uint32_t sample_flags)
+{`,
+   `// ${PERF}: climate pre-screen ------------------------------------------------
+int g_sf_prune_on = 0;
+static int64_t g_sf_tlo, g_sf_thi, g_sf_hlo, g_sf_hhi;
+
+static void sf_range_add(int64_t *lo, int64_t *hi, int32_t a, int32_t b, int *first)
+{
+    if (*first || a < *lo) *lo = a;
+    if (*first || b > *hi) *hi = b;
+}
+
+// Sets up the pre-screen for the biomes in 'mask'. Returns 1 if it can be
+// used (all targets are surface biomes in a 1.18+ tree), else 0.
+int sf_biome_prune_setup(int mc, const uint32_t mask[8])
+{
+    g_sf_prune_on = 0;
+    if (mc < MC_1_18 || g_sf_fixed_biome >= 0) return 0;
+    int first = 1, any = 0;
+    int64_t tlo = 0, thi = 0, hlo = 0, hhi = 0;
+    #define SF_IN(id) ((id) >= 0 && (id) < 256 && ((mask[(id) >> 5] >> ((id) & 31)) & 1))
+    if (mc >= MC_1_21_5)
+    {
+        const ExtTree *t = mc >= MC_26_3 ? &ext263 : mc >= MC_26_2 ? &ext262 : &ext2115;
+        for (int i = 0; i < t->len; i++)
+        {
+            const ExtNode *n = &t->nodes[i];
+            if (n->count != 0 || !SF_IN(n->biome)) continue;
+            const int32_t *dp = t->param[n->p[4]];
+            if (!((dp[0] == 0 && dp[1] == 0) || (dp[0] == 10000 && dp[1] == 10000))) return 0; // cave biome
+            const int32_t *tp = t->param[n->p[0]], *hp = t->param[n->p[1]];
+            sf_range_add(&tlo, &thi, tp[0], tp[1], &first);
+            sf_range_add(&hlo, &hhi, hp[0], hp[1], &first);
+            first = 0; any = 1;
+        }
+        if (!any) return 0;
+    }
+    else
+    {
+        const uint64_t *nodes; const int32_t (*param)[2]; size_t len;
+        if (mc >= MC_1_21_WD) { nodes = btree21wd_nodes; param = btree21wd_param; len = sizeof(btree21wd_nodes) / 8; }
+        else if (mc >= MC_1_20_6) { nodes = btree20_nodes; param = btree20_param; len = sizeof(btree20_nodes) / 8; }
+        else if (mc >= MC_1_19_4) { nodes = btree19_nodes; param = btree19_param; len = sizeof(btree19_nodes) / 8; }
+        else if (mc >= MC_1_19_2) { nodes = btree192_nodes; param = btree192_param; len = sizeof(btree192_nodes) / 8; }
+        else { nodes = btree18_nodes; param = btree18_param; len = sizeof(btree18_nodes) / 8; }
+        for (size_t i = 0; i < len; i++)
+        {
+            uint64_t n = nodes[i];
+            if ((n >> 56) != 0xFF) continue; // leaves only
+            int id = (int)((n >> 48) & 0xFF);
+            if (!SF_IN(id)) continue;
+            const int32_t *dp = param[(n >> 32) & 0xFF];
+            if (!((dp[0] == 0 && dp[1] == 0) || (dp[0] == 10000 && dp[1] == 10000))) return 0;
+            const int32_t *tp = param[n & 0xFF], *hp = param[(n >> 8) & 0xFF];
+            sf_range_add(&tlo, &thi, tp[0], tp[1], &first);
+            sf_range_add(&hlo, &hhi, hp[0], hp[1], &first);
+            first = 0; any = 1;
+        }
+        if (!any) return 0;
+    }
+    #undef SF_IN
+    // beyond the edge of the climate space the nearest edge box wins
+    g_sf_tlo = tlo <= -10000 ? INT64_MIN : tlo;  g_sf_thi = thi >= 10000 ? INT64_MAX : thi;
+    g_sf_hlo = hlo <= -10000 ? INT64_MIN : hlo;  g_sf_hhi = hhi >= 10000 ? INT64_MAX : hhi;
+    if (g_sf_tlo == INT64_MIN && g_sf_thi == INT64_MAX && g_sf_hlo == INT64_MIN && g_sf_hhi == INT64_MAX)
+        return 0; // nothing to gain
+    g_sf_prune_on = 1;
+    return 1;
+}
+
+int sampleBiomeNoise(const BiomeNoise *bn, int64_t *np, int x, int y, int z,
+    uint64_t *dat, uint32_t sample_flags)
+{`],
+  [`    c = sampleDoublePerlin(&bn->climate[NP_CONTINENTALNESS], px, 0, pz);
+    e = sampleDoublePerlin(&bn->climate[NP_EROSION], px, 0, pz);
+    w = sampleDoublePerlin(&bn->climate[NP_WEIRDNESS], px, 0, pz);
+`,
+   `    int have_th = 0;
+    if (g_sf_prune_on && !np && !(sample_flags & SAMPLE_NO_BIOME)) // ${PERF}
+    {
+        t = sampleDoublePerlin(&bn->climate[NP_TEMPERATURE], px, 0, pz);
+        int64_t tq = (int64_t)(10000.0F*t);
+        if (tq < g_sf_tlo || tq > g_sf_thi) return -2;
+        h = sampleDoublePerlin(&bn->climate[NP_HUMIDITY], px, 0, pz);
+        int64_t hq = (int64_t)(10000.0F*h);
+        if (hq < g_sf_hlo || hq > g_sf_hhi) return -2;
+        have_th = 1;
+    }
+
+    c = sampleDoublePerlin(&bn->climate[NP_CONTINENTALNESS], px, 0, pz);
+    e = sampleDoublePerlin(&bn->climate[NP_EROSION], px, 0, pz);
+    w = sampleDoublePerlin(&bn->climate[NP_WEIRDNESS], px, 0, pz);
+`],
+  [`    t = sampleDoublePerlin(&bn->climate[NP_TEMPERATURE], px, 0, pz);
+    h = sampleDoublePerlin(&bn->climate[NP_HUMIDITY], px, 0, pz);
+
+    int64_t l_np[6];`,
+   `    if (!have_th)
+    {
+        t = sampleDoublePerlin(&bn->climate[NP_TEMPERATURE], px, 0, pz);
+        h = sampleDoublePerlin(&bn->climate[NP_HUMIDITY], px, 0, pz);
+    }
+
+    int64_t l_np[6];`],
+], PERF);

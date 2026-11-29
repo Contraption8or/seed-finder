@@ -15,6 +15,7 @@ const SHIP = 100;
 // Structures whose biome check happens underground (cave biomes) or never.
 const NOT_SURFACE_CHECKED = new Set([11, 12, 13, 24]); // ruined portals, ancient city, trial chambers
 const CHEST_STRUCTS = [1, 2, 4, 14, 7, 11, 10];
+const MAX_CHESTS = { 1: 4, 2: 2, 4: 1, 7: 1, 10: 1, 11: 1, 14: 1 };
 
 const list = (ids, name, max = 4) => {
   const n = [...ids].map(name);
@@ -34,11 +35,10 @@ export function clusterBound(info, D) {
   return n;
 }
 
-export function analyze(filters, ctx) {
+function core(F, ctx) {
   const errors = [], warnings = [];
   const err = (msg, ...idx) => errors.push({ msg, idx });
   const warn = (msg, ...idx) => warnings.push({ msg, idx });
-  const F = filters.map((f, i) => ({ ...f, i }));
   const single = ctx.wt === 3 || ctx.wt === 4 ? ctx.fixed : -1;
   const singleName = single >= 0 ? ctx.name(single) : '';
   const worldLabel = ctx.wt === 3 ? 'Superflat world (all Plains)' : `Single Biome world (${singleName})`;
@@ -80,6 +80,36 @@ export function analyze(filters, ctx) {
         if (min > bound) err(`At most ${bound} ${ctx.label(f.st)}${bound === 1 ? '' : 's'} can fit within ${f.radius} blocks (they're spaced ${info.regionSize * 16} blocks apart), so ${min} is impossible.`, f.i);
         if (st === 20 && info.dim === 1 && f.radius < 1008 - 16)
           err(`End Cities never generate within 1008 blocks of the End's center, so a radius of ${f.radius} can never match.`, f.i);
+        // "where" conditions from code
+        const w = f.where;
+        if (w) {
+          for (const b of [w.biomeA, w.biomeB].filter(Boolean)) {
+            const missing = b.ids.filter((id) => !ctx.biomeExists(id, 0));
+            if (missing.length) err(`${list(missing, ctx.name)} ${missing.length === 1 ? "doesn't" : "don't"} exist in this version.`, f.i);
+            if (!b.not && info.dim === 0 && b.y >= 48 && !NOT_SURFACE_CHECKED.has(st)) {
+              const ok = ctx.allowedBiomes(st, f.st === 5 ? f.variant || 0 : 0);
+              if (ok.size && !b.ids.some((id) => ok.has(id))) err(`${ctx.label(f.st)} never generates in ${list(b.ids, ctx.name)}; it needs ${list(ok, ctx.name)}.`, f.i);
+            }
+            if (single >= 0 && info.dim === 0) {
+              if (!b.not && !b.ids.includes(single)) err(`The whole ${worldLabel} is ${singleName}, at every height.`, f.i);
+              if (b.not && b.ids.includes(single)) err(`The whole ${worldLabel} is ${singleName}, so that biome can't be avoided.`, f.i);
+            }
+          }
+          if (w.height) {
+            if (info.dim !== 0) err('Height conditions only work for Overworld structures.', f.i);
+            else if (w.height[0] > w.height[1]) err(`Height: minimum (${w.height[0]}) is more than maximum (${w.height[1]}).`, f.i);
+            else if (w.height[1] < -64 || w.height[0] > 320) err('That height range is outside the world (Y −64 to 320).', f.i);
+          }
+          if (w.near) {
+            const ni = ctx.structInfo(w.near.st === SHIP ? 20 : w.near.st);
+            if (!ni.available) err(`${ctx.label(w.near.st)} doesn't exist in this version or world type.`, f.i);
+            else if (ni.dim !== info.dim) err(`${ctx.label(f.st)} and ${ctx.label(w.near.st)} are in different dimensions, so they can't be near each other.`, f.i);
+            // the game never places a pillager outpost within 10 chunks of a village
+            else if (((st === 5 && w.near.st === 10) || (st === 10 && w.near.st === 5)) && w.near.dist <= 160)
+              err("Pillager outposts never generate within 10 chunks (~160 blocks) of a village, so they can't be that close.", f.i);
+          }
+          if (w.chests && (MAX_CHESTS[st] || 0) < w.chests) err(`${ctx.label(f.st)} has at most ${MAX_CHESTS[st] || 0} guaranteed chest${MAX_CHESTS[st] === 1 ? '' : 's'}.`, f.i);
+        }
       } else {
         const bound = clusterBound(info, f.size);
         if (f.count > bound) err(`${ctx.label(f.st)}s are spaced so that at most ${bound} can be within ${f.size} blocks of each other; ${f.count} is impossible.`, f.i);
@@ -203,4 +233,20 @@ export function analyze(filters, ctx) {
   const seen = new Set();
   const uniq = (arr) => arr.filter((e) => (seen.has(e.msg) ? false : seen.add(e.msg)));
   return { errors: uniq(errors), warnings: uniq(warnings) };
+}
+
+// "or" groups: a group only blocks the search when every option is impossible.
+export function analyze(filters, ctx) {
+  const F = filters.map((f, i) => ({ ...f, i }));
+  const res = core(F.filter((f) => !f.group), ctx);
+  const groups = new Map();
+  for (const f of F) if (f.group) { if (!groups.has(f.group)) groups.set(f.group, []); groups.get(f.group).push(f); }
+  for (const members of groups.values()) {
+    const per = members.map((m) => core([m], ctx));
+    if (per.every((r) => r.errors.length))
+      res.errors.push({ msg: `None of the "or" options can match: ${per.map((r) => r.errors[0].msg).join(' / ')}`, idx: members.map((m) => m.i) });
+    else per.forEach((r, k) => r.errors.forEach((e) => res.warnings.push({ msg: `One "or" option can never match: ${e.msg}`, idx: [members[k].i] })));
+    per.forEach((r) => res.warnings.push(...r.warnings));
+  }
+  return res;
 }

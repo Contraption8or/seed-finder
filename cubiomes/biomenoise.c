@@ -1144,6 +1144,74 @@ void initBiomeNoise(BiomeNoise *bn, int mc)
 
 
 /// Biome sampler for MC 1.18
+// Seed Finder perf: climate pre-screen ------------------------------------------------
+int g_sf_prune_on = 0;
+static int64_t g_sf_tlo, g_sf_thi, g_sf_hlo, g_sf_hhi;
+
+static void sf_range_add(int64_t *lo, int64_t *hi, int32_t a, int32_t b, int *first)
+{
+    if (*first || a < *lo) *lo = a;
+    if (*first || b > *hi) *hi = b;
+}
+
+// Sets up the pre-screen for the biomes in 'mask'. Returns 1 if it can be
+// used (all targets are surface biomes in a 1.18+ tree), else 0.
+int sf_biome_prune_setup(int mc, const uint32_t mask[8])
+{
+    g_sf_prune_on = 0;
+    if (mc < MC_1_18 || g_sf_fixed_biome >= 0) return 0;
+    int first = 1, any = 0;
+    int64_t tlo = 0, thi = 0, hlo = 0, hhi = 0;
+    #define SF_IN(id) ((id) >= 0 && (id) < 256 && ((mask[(id) >> 5] >> ((id) & 31)) & 1))
+    if (mc >= MC_1_21_5)
+    {
+        const ExtTree *t = mc >= MC_26_3 ? &ext263 : mc >= MC_26_2 ? &ext262 : &ext2115;
+        for (int i = 0; i < t->len; i++)
+        {
+            const ExtNode *n = &t->nodes[i];
+            if (n->count != 0 || !SF_IN(n->biome)) continue;
+            const int32_t *dp = t->param[n->p[4]];
+            if (!((dp[0] == 0 && dp[1] == 0) || (dp[0] == 10000 && dp[1] == 10000))) return 0; // cave biome
+            const int32_t *tp = t->param[n->p[0]], *hp = t->param[n->p[1]];
+            sf_range_add(&tlo, &thi, tp[0], tp[1], &first);
+            sf_range_add(&hlo, &hhi, hp[0], hp[1], &first);
+            first = 0; any = 1;
+        }
+        if (!any) return 0;
+    }
+    else
+    {
+        const uint64_t *nodes; const int32_t (*param)[2]; size_t len;
+        if (mc >= MC_1_21_WD) { nodes = btree21wd_nodes; param = btree21wd_param; len = sizeof(btree21wd_nodes) / 8; }
+        else if (mc >= MC_1_20_6) { nodes = btree20_nodes; param = btree20_param; len = sizeof(btree20_nodes) / 8; }
+        else if (mc >= MC_1_19_4) { nodes = btree19_nodes; param = btree19_param; len = sizeof(btree19_nodes) / 8; }
+        else if (mc >= MC_1_19_2) { nodes = btree192_nodes; param = btree192_param; len = sizeof(btree192_nodes) / 8; }
+        else { nodes = btree18_nodes; param = btree18_param; len = sizeof(btree18_nodes) / 8; }
+        for (size_t i = 0; i < len; i++)
+        {
+            uint64_t n = nodes[i];
+            if ((n >> 56) != 0xFF) continue; // leaves only
+            int id = (int)((n >> 48) & 0xFF);
+            if (!SF_IN(id)) continue;
+            const int32_t *dp = param[(n >> 32) & 0xFF];
+            if (!((dp[0] == 0 && dp[1] == 0) || (dp[0] == 10000 && dp[1] == 10000))) return 0;
+            const int32_t *tp = param[n & 0xFF], *hp = param[(n >> 8) & 0xFF];
+            sf_range_add(&tlo, &thi, tp[0], tp[1], &first);
+            sf_range_add(&hlo, &hhi, hp[0], hp[1], &first);
+            first = 0; any = 1;
+        }
+        if (!any) return 0;
+    }
+    #undef SF_IN
+    // beyond the edge of the climate space the nearest edge box wins
+    g_sf_tlo = tlo <= -10000 ? INT64_MIN : tlo;  g_sf_thi = thi >= 10000 ? INT64_MAX : thi;
+    g_sf_hlo = hlo <= -10000 ? INT64_MIN : hlo;  g_sf_hhi = hhi >= 10000 ? INT64_MAX : hhi;
+    if (g_sf_tlo == INT64_MIN && g_sf_thi == INT64_MAX && g_sf_hlo == INT64_MIN && g_sf_hhi == INT64_MAX)
+        return 0; // nothing to gain
+    g_sf_prune_on = 1;
+    return 1;
+}
+
 int sampleBiomeNoise(const BiomeNoise *bn, int64_t *np, int x, int y, int z,
     uint64_t *dat, uint32_t sample_flags)
 {
@@ -1163,6 +1231,18 @@ int sampleBiomeNoise(const BiomeNoise *bn, int64_t *np, int x, int y, int z,
         pz += sampleDoublePerlin(&bn->climate[NP_SHIFT], z, x, 0) * 4.0;
     }
 
+    int have_th = 0;
+    if (g_sf_prune_on && !np && !(sample_flags & SAMPLE_NO_BIOME)) // Seed Finder perf
+    {
+        t = sampleDoublePerlin(&bn->climate[NP_TEMPERATURE], px, 0, pz);
+        int64_t tq = (int64_t)(10000.0F*t);
+        if (tq < g_sf_tlo || tq > g_sf_thi) return -2;
+        h = sampleDoublePerlin(&bn->climate[NP_HUMIDITY], px, 0, pz);
+        int64_t hq = (int64_t)(10000.0F*h);
+        if (hq < g_sf_hlo || hq > g_sf_hhi) return -2;
+        have_th = 1;
+    }
+
     c = sampleDoublePerlin(&bn->climate[NP_CONTINENTALNESS], px, 0, pz);
     e = sampleDoublePerlin(&bn->climate[NP_EROSION], px, 0, pz);
     w = sampleDoublePerlin(&bn->climate[NP_WEIRDNESS], px, 0, pz);
@@ -1178,8 +1258,11 @@ int sampleBiomeNoise(const BiomeNoise *bn, int64_t *np, int x, int y, int z,
         d = 1.0 - (y * 4) / 128.0 - 83.0/160.0 + off;
     }
 
-    t = sampleDoublePerlin(&bn->climate[NP_TEMPERATURE], px, 0, pz);
-    h = sampleDoublePerlin(&bn->climate[NP_HUMIDITY], px, 0, pz);
+    if (!have_th)
+    {
+        t = sampleDoublePerlin(&bn->climate[NP_TEMPERATURE], px, 0, pz);
+        h = sampleDoublePerlin(&bn->climate[NP_HUMIDITY], px, 0, pz);
+    }
 
     int64_t l_np[6];
     int64_t *p_np = np ? np : l_np;

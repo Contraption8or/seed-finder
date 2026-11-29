@@ -313,11 +313,21 @@ EXPORT(eng_spawn_height) int eng_spawn_height(void)
 //  8 SPAWN_HEIGHT  p2 = min y, p3 = max y (approximate surface)
 //  9 CHESTS        p2 = radius, p3 = min chests, p4 = cluster size (blocks)
 //  (1 SPAWN_BIOME also: p2 = biome size radius (0 = off), p3 = min % covered)
+//
+//  Every record: [7] = "or" group (0 = must match; records sharing a group id
+//  pass if any one of them does).
+//  3 STRUCT "where" conditions, checked at each structure:
+//   [16] flags: 1 biome A in / 2 biome A not in / 4 biome B in / 8 biome B not in,
+//               16 surface height in [19..20], 32 another structure [21] within [22],
+//               64 >= [23] guaranteed chests, 128 igloo basement,
+//               256 giant ruined portal, 512 buried/underground ruined portal
+//   [17] quart-y for biome A, [18] quart-y for biome B
+//   [24..31] biome mask A, [32..39] biome mask B
 
 enum { F_SPAWN_BIOME = 1, F_BIOME = 2, F_STRUCT = 3, F_STRONGHOLD = 4, F_SLIME = 5,
        F_CLUSTER = 6, F_SPAWN_DIST = 7, F_SPAWN_HEIGHT = 8, F_CHESTS = 9 };
 #define FHDR 4
-#define FREC 16
+#define FREC 40
 #define FMAX 32
 
 static int32_t filters[FHDR + FREC * FMAX];
@@ -343,7 +353,13 @@ static int biome_check_lim(int dim, int cx, int cz, int R, const int32_t *mask,
     int w = x1 - x0 + 1, h = z1 - z0 + 1;
     Range r = { s, x0, z0, w, h, qy, 1 };
     int *buf = ensure_cache(getMinCacheSize(g, s, w, 1, h));
-    if (!buf || genBiomes(g, buf, r)) return 0;
+    if (!buf) return 0;
+    // only "is it one of these biomes?" matters here: let cubiomes skip most
+    // of the work for points whose climate rules the targets out (exact)
+    if (dim == DIM_OVERWORLD) sf_biome_prune_setup(g_mc, (const uint32_t *) mask);
+    int err = genBiomes(g, buf, r);
+    g_sf_prune_on = 0;
+    if (err) return 0;
     long long R2 = (long long) R * R;
     long long slack = mode == 3 ? 0 : (long long) s * s; // presence: cells touching the circle
     uint32_t want[8], got[8] = {0};
@@ -470,9 +486,82 @@ static int struct_candidates(int st, int cx, int cz, int R, int limit)
 }
 
 // Counts viable structures (with variant requirements) up to 'limit'.
-static int struct_count(const int32_t *f, int cx, int cz, int limit)
+static int struct_count_r(const int32_t *f, int cx, int cz, int R, int limit);
+static int struct_count(const int32_t *f, int cx, int cz, int limit) { return struct_count_r(f, cx, cz, f[2], limit); }
+
+static SurfaceNoise snO;
+static int seededSNO_seed_valid = 0;
+static uint64_t seededSNO_seed = 0;
+
+// approximate surface height (blocks) at a block position
+static int approx_height(int bx, int bz)
 {
-    int st = f[1], R = f[2], variant = f[5], flags = f[6];
+    if (!seededSNO_seed_valid || seededSNO_seed != g_seed)
+    {
+        initSurfaceNoise(&snO, DIM_OVERWORLD, g_seed);
+        seededSNO_seed = g_seed; seededSNO_seed_valid = 1;
+    }
+    float y = 0; int id;
+    if (mapApproxHeight(&y, &id, gen_for(DIM_OVERWORLD), &snO, bx >> 2, bz >> 2, 1, 1)) return -9999;
+    return (int) y;
+}
+
+static int struct_exists_near(int st, int x, int z, int D)
+{
+    int32_t tmp[FREC] = {0};
+    tmp[0] = F_STRUCT; tmp[1] = st; tmp[2] = D; tmp[3] = 1; tmp[4] = -1;
+    return struct_count_r(tmp, x, z, D, 1) >= 1;
+}
+
+// "where" conditions for one structure at p (see the record layout above)
+static int struct_where(const int32_t *f, int st, int dim, Pos p)
+{
+    int pf = f[16];
+    if (!pf) return 1;
+    int bx = p.x + 8, bz = p.z + 8;
+    Generator *g = gen_for(dim);
+    if (pf & 3)
+    {
+        int id = getBiomeAt(g, 4, bx >> 2, f[17], bz >> 2);
+        int in = mask_has(f + 24, id);
+        if ((pf & 1) && !in) return 0;
+        if ((pf & 2) && in) return 0;
+    }
+    if (pf & 12)
+    {
+        int id = getBiomeAt(g, 4, bx >> 2, f[18], bz >> 2);
+        int in = mask_has(f + 32, id);
+        if ((pf & 4) && !in) return 0;
+        if ((pf & 8) && in) return 0;
+    }
+    if (pf & 16)
+    {
+        if (dim != DIM_OVERWORLD) return 0;
+        int y = approx_height(bx, bz);
+        if (y < f[19] || y > f[20]) return 0;
+    }
+    if ((pf & 64) && chest_count(st, p.x, p.z) < f[23]) return 0;
+    if (pf & 128)
+    {
+        StructureVariant sv;
+        getVariant(&sv, Igloo, g_mc, g_seed, p.x, p.z, -1);
+        if (!sv.basement) return 0;
+    }
+    if (pf & (256 | 512))
+    {
+        StructureVariant sv;
+        int id = getBiomeAt(g, 4, bx >> 2, 15, bz >> 2);
+        getVariant(&sv, st, g_mc, g_seed, p.x, p.z, id);
+        if ((pf & 256) && !sv.giant) return 0;
+        if ((pf & 512) && !sv.underground) return 0;
+    }
+    if ((pf & 32) && !struct_exists_near(f[21], p.x, p.z, f[22])) return 0;
+    return 1;
+}
+
+static int struct_count_r(const int32_t *f, int cx, int cz, int R, int limit)
+{
+    int st = f[1], variant = f[5], flags = f[6];
     int wantShip = (st == ST_END_CITY_SHIP);
     st = struct_base(st);
     StructureConfig sc;
@@ -495,6 +584,7 @@ static int struct_count(const int32_t *f, int cx, int cz, int limit)
             if ((flags & 1) && !ab) continue;
             if ((flags & 2) && ab) continue;
         }
+        if (!struct_where(f, st, sc.dim, p)) continue;
         if (++n >= limit) return n;
     }
     return n;
@@ -511,8 +601,13 @@ static int stronghold_count(int cx, int cz, int R, int limit)
     for (int i = 0; i < 128; i++)
     {
         int near = d2(ap.x - cx, ap.z - cz) <= R2s;
-        int more = nextStronghold(&sh, g);
-        if (near && d2(sh.pos.x - cx, sh.pos.z - cz) <= (long long) R * R)
+        // snapping moves a stronghold at most ~128 blocks, so one this deep
+        // inside the radius counts without knowing exactly where it lands
+        int inside = R > 128 && d2(ap.x - cx, ap.z - cz) <= (long long)(R - 128) * (R - 128);
+        // 1.19.3+: biome snapping uses its own forked RNG, so strongholds whose
+        // exact spot doesn't matter skip the (expensive) biome scan
+        int more = nextStronghold(&sh, (g_mc > MC_1_19_2 && (!near || inside)) ? NULL : g);
+        if (inside || (near && d2(sh.pos.x - cx, sh.pos.z - cz) <= (long long) R * R))
             if (++n >= limit) return n;
         if (more <= 0) break;
         ap = sh.nextapprox;
@@ -573,31 +668,119 @@ static int dim_of_struct(int st)
     return sc.dim;
 }
 
+typedef struct { int ox, oz, nx, nz, fixedCenter; } Centre;
+
+// One filter in one pass. Returns 0 if it fails, 1 otherwise (including
+// "nothing to check in this pass").
+static int eval_one(const int32_t *f, int pass, const Centre *c)
+{
+    switch (f[0])
+    {
+    case F_SPAWN_DIST:
+        if (pass != 0) return 1;
+        {
+            Pos sp = spawn_cached();
+            long long dd = d2(sp.x, sp.z);
+            if (dd > (long long) f[2] * f[2]) return 0;
+            if (dd < (long long) f[3] * f[3]) return 0;
+        }
+        return 1;
+    case F_SPAWN_BIOME:
+        if (pass == 0)
+        {
+            Pos sp = spawn_cached();
+            int id = getBiomeAt(gen_for(DIM_OVERWORLD), 4, sp.x >> 2, 15, sp.z >> 2);
+            if (mask_has(f + 8, id) == (f[1] != 0)) return 0;
+        }
+        else if (pass == 2 && f[2] > 0 && !f[1])
+        {   // biome size: the spawn biome(s) cover >= p3 % of a radius-p2 circle
+            Pos sp = spawn_cached();
+            if (!biome_check_lim(DIM_OVERWORLD, sp.x, sp.z, f[2], f + 8, 3, 15,
+                                 f[3] > 0 ? f[3] : 90, 100, 112)) return 0;
+        }
+        return 1;
+    case F_SPAWN_HEIGHT:
+        if (pass != 0) return 1;
+        {
+            int y = eng_spawn_height();
+            if (y < f[2] || y > f[3]) return 0;
+        }
+        return 1;
+    case F_CHESTS:
+        if (pass != 1) return 1;
+        return chests_check(c->ox, c->oz, f[2], f[3], f[4] > 0 ? f[4] : 16);
+    case F_SLIME:
+        if (pass != 1) return 1;
+        return slime_count(c->ox, c->oz, f[2], f[3]) >= f[3];
+    case F_STRUCT:
+        if (pass != 1) return 1;
+        {
+            int sd = dim_of_struct(f[1]);
+            int cx = sd == DIM_OVERWORLD ? c->ox : sd == DIM_NETHER ? c->nx : 0;
+            int cz = sd == DIM_OVERWORLD ? c->oz : sd == DIM_NETHER ? c->nz : 0;
+            int mn = f[3], mx = f[4];
+            int limit = mx >= 0 ? mx + 1 : (mn > 0 ? mn : 1);
+            int n = struct_count(f, cx, cz, limit);
+            if (n < mn) return 0;
+            if (mx >= 0 && n > mx) return 0;
+        }
+        return 1;
+    case F_CLUSTER:
+        if (pass != 1) return 1;
+        {
+            int sd = dim_of_struct(f[1]);
+            int cx = sd == DIM_OVERWORLD ? c->ox : sd == DIM_NETHER ? c->nx : 0;
+            int cz = sd == DIM_OVERWORLD ? c->oz : sd == DIM_NETHER ? c->nz : 0;
+            return cluster_check(f[1], cx, cz, f[2], f[3], f[4], 1);
+        }
+    case F_STRONGHOLD:
+        if (pass != 1) return 1;
+        {
+            int mn = f[3] > 0 ? f[3] : 0, mx = f[4];
+            int limit = mx >= 0 ? mx + 1 : (mn > 0 ? mn : 1);
+            int n = stronghold_count(c->ox, c->oz, f[2], limit);
+            if (n < mn) return 0;
+            if (mx >= 0 && n > mx) return 0;
+        }
+        return 1;
+    case F_BIOME:
+        if (pass != 2) return 1;
+        {
+            int dim = f[1];
+            int cx = dim == DIM_OVERWORLD ? c->ox : dim == DIM_NETHER ? c->nx : 0;
+            int cz = dim == DIM_OVERWORLD ? c->oz : dim == DIM_NETHER ? c->nz : 0;
+            return biome_check(dim, cx, cz, f[2], f + 8, f[3], f[4], f[5], f[6]);
+        }
+    }
+    return 1;
+}
+
 static int test_seed(uint64_t seed)
 {
     set_seed(seed);
     int center = filters[0];
     int nf = filters[1];
     if (nf > FMAX) nf = FMAX;
-    int ox = 0, oz = 0;               // overworld centre (when known)
-    if (center == 2) { ox = filters[2]; oz = filters[3]; }
-    const int fixedCenter = center != 1;
+    Centre c = { 0, 0, 0, 0, center != 1 };
+    if (center == 2) { c.ox = filters[2]; c.oz = filters[3]; }
 
-    // Phase A: checks that need neither biomes nor the spawn point.
+    // Phase A: checks that need neither biomes nor the spawn point
+    // (only for filters that must match; "or" groups are checked at the end).
     for (int i = 0; i < nf; i++)
     {
         const int32_t *f = filters + FHDR + i * FREC;
-        if (f[0] == F_SLIME && fixedCenter)
+        if (f[7]) continue;
+        if (f[0] == F_SLIME && c.fixedCenter)
         {
-            if (slime_count(ox, oz, f[2], f[3]) < f[3]) return 0;
+            if (slime_count(c.ox, c.oz, f[2], f[3]) < f[3]) return 0;
         }
         else if (f[0] == F_STRUCT || f[0] == F_CLUSTER)
         {
             int sd = dim_of_struct(f[1]);
             if (sd == 99) return 0;
-            if (sd != DIM_END && !fixedCenter) continue;
-            int cx = sd == DIM_OVERWORLD ? ox : sd == DIM_NETHER ? floordiv(ox, 8) : 0;
-            int cz = sd == DIM_OVERWORLD ? oz : sd == DIM_NETHER ? floordiv(oz, 8) : 0;
+            if (sd != DIM_END && !c.fixedCenter) continue;
+            int cx = sd == DIM_OVERWORLD ? c.ox : sd == DIM_NETHER ? floordiv(c.ox, 8) : 0;
+            int cz = sd == DIM_OVERWORLD ? c.oz : sd == DIM_NETHER ? floordiv(c.oz, 8) : 0;
             if (f[0] == F_STRUCT)
             {
                 int mn = f[3];
@@ -609,98 +792,52 @@ static int test_seed(uint64_t seed)
 
     if (center == 1)
     {
+        // Cheap pre-check: the first coarse pass of the spawn search puts the
+        // spawn within 640 blocks of P1, so a structure within R of spawn must
+        // be within R + 640 of P1. Rejects most seeds before the full search.
+        if (g_mc >= MC_1_18 && g_wt != WT_FLAT)
+        {
+            Pos p1 = {0, 0};
+            int haveP1 = 0;
+            for (int i = 0; i < nf; i++)
+            {
+                const int32_t *f = filters + FHDR + i * FREC;
+                if (f[7] || f[0] != F_STRUCT || f[3] < 1 || dim_of_struct(f[1]) != DIM_OVERWORLD) continue;
+                if (!haveP1) { p1 = findFittestPosCoarse(gen_for(DIM_OVERWORLD)); haveP1 = 1; }
+                if (struct_count_r(f, p1.x, p1.z, f[2] + 640, f[3]) < f[3]) return 0;
+            }
+        }
         Pos sp = spawn_cached();
-        ox = sp.x; oz = sp.z;
+        c.ox = sp.x; c.oz = sp.z;
     }
-    const int nx = floordiv(ox, 8), nz = floordiv(oz, 8); // nether centre
+    c.nx = floordiv(c.ox, 8); c.nz = floordiv(c.oz, 8); // nether centre
 
-    // Phase B: cheapest first.
+    // Phase B: filters that must match, cheapest first.
     for (int pass = 0; pass < 3; pass++)
     for (int i = 0; i < nf; i++)
     {
         const int32_t *f = filters + FHDR + i * FREC;
-        switch (f[0])
+        if (!f[7] && !eval_one(f, pass, &c)) return 0;
+    }
+
+    // "or" groups: each needs at least one member to fully match.
+    for (int i = 0; i < nf; i++)
+    {
+        int grp = filters[FHDR + i * FREC + 7];
+        if (!grp) continue;
+        int seenBefore = 0;
+        for (int j = 0; j < i; j++) if (filters[FHDR + j * FREC + 7] == grp) { seenBefore = 1; break; }
+        if (seenBefore) continue;
+        int ok = 0;
+        for (int j = i; j < nf && !ok; j++)
         {
-        case F_SPAWN_DIST:
-            if (pass != 0) break;
-            {
-                Pos sp = spawn_cached();
-                long long dd = d2(sp.x, sp.z);
-                if (dd > (long long) f[2] * f[2]) return 0;
-                if (dd < (long long) f[3] * f[3]) return 0;
-            }
-            break;
-        case F_SPAWN_BIOME:
-            if (pass == 0)
-            {
-                Pos sp = spawn_cached();
-                int id = getBiomeAt(gen_for(DIM_OVERWORLD), 4, sp.x >> 2, 15, sp.z >> 2);
-                if (mask_has(f + 8, id) == (f[1] != 0)) return 0;
-            }
-            else if (pass == 2 && f[2] > 0 && !f[1])
-            {   // biome size: the spawn biome(s) cover >= p3 % of a radius-p2 circle
-                Pos sp = spawn_cached();
-                if (!biome_check_lim(DIM_OVERWORLD, sp.x, sp.z, f[2], f + 8, 3, 15,
-                                     f[3] > 0 ? f[3] : 90, 100, 112)) return 0;
-            }
-            break;
-        case F_CHESTS:
-            if (pass != 1) break;
-            if (!chests_check(ox, oz, f[2], f[3], f[4] > 0 ? f[4] : 16)) return 0;
-            break;
-        case F_SPAWN_HEIGHT:
-            if (pass != 0) break;
-            {
-                int y = eng_spawn_height();
-                if (y < f[2] || y > f[3]) return 0;
-            }
-            break;
-        case F_SLIME:
-            if (pass != 1 || fixedCenter) break;
-            if (slime_count(ox, oz, f[2], f[3]) < f[3]) return 0;
-            break;
-        case F_STRUCT:
-            if (pass != 1) break;
-            {
-                int sd = dim_of_struct(f[1]);
-                int cx = sd == DIM_OVERWORLD ? ox : sd == DIM_NETHER ? nx : 0;
-                int cz = sd == DIM_OVERWORLD ? oz : sd == DIM_NETHER ? nz : 0;
-                int mn = f[3], mx = f[4];
-                int limit = mx >= 0 ? mx + 1 : (mn > 0 ? mn : 1);
-                int n = struct_count(f, cx, cz, limit);
-                if (n < mn) return 0;
-                if (mx >= 0 && n > mx) return 0;
-            }
-            break;
-        case F_CLUSTER:
-            if (pass != 1) break;
-            {
-                int sd = dim_of_struct(f[1]);
-                int cx = sd == DIM_OVERWORLD ? ox : sd == DIM_NETHER ? nx : 0;
-                int cz = sd == DIM_OVERWORLD ? oz : sd == DIM_NETHER ? nz : 0;
-                if (!cluster_check(f[1], cx, cz, f[2], f[3], f[4], 1)) return 0;
-            }
-            break;
-        case F_STRONGHOLD:
-            if (pass != 1) break;
-            {
-                int mn = f[3] > 0 ? f[3] : 0, mx = f[4];
-                int limit = mx >= 0 ? mx + 1 : (mn > 0 ? mn : 1);
-                int n = stronghold_count(ox, oz, f[2], limit);
-                if (n < mn) return 0;
-                if (mx >= 0 && n > mx) return 0;
-            }
-            break;
-        case F_BIOME:
-            if (pass != 2) break;
-            {
-                int dim = f[1];
-                int cx = dim == DIM_OVERWORLD ? ox : dim == DIM_NETHER ? nx : 0;
-                int cz = dim == DIM_OVERWORLD ? oz : dim == DIM_NETHER ? nz : 0;
-                if (!biome_check(dim, cx, cz, f[2], f + 8, f[3], f[4], f[5], f[6])) return 0;
-            }
-            break;
+            const int32_t *f = filters + FHDR + j * FREC;
+            if (f[7] != grp) continue;
+            int all = 1;
+            for (int pass = 0; pass < 3 && all; pass++) all = eval_one(f, pass, &c);
+            ok = all;
         }
+        if (!ok) return 0;
     }
     return 1;
 }
@@ -747,3 +884,14 @@ EXPORT(eng_map_y) int *eng_map_y(int dim, int x, int z, int w, int h, int qy)
 
 EXPORT(eng_viable_biome) int eng_viable_biome(int st, int id) { return isViableFeatureBiome(g_mc, st, id); }
 EXPORT(eng_sh_biome) int eng_sh_biome(int id) { return isStrongholdBiome(g_mc, id); }
+
+// Cheap spawn estimate (climate search only, no surface refinement).
+EXPORT(eng_spawn_estimate) int *eng_spawn_estimate(void)
+{
+    Pos p = estimateSpawn(gen_for(DIM_OVERWORLD), NULL);
+    outbuf[0] = p.x; outbuf[1] = p.z;
+    return outbuf;
+}
+
+// Approximate ground height (blocks) at a block position (Overworld).
+EXPORT(eng_height_at) int eng_height_at(int x, int z) { return approx_height(x, z); }
